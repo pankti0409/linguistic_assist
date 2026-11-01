@@ -10,7 +10,7 @@ import Daily, {
   type DailyEventObjectParticipantLeft,
   type DailyEventObjectTrack,
 } from '@daily-co/daily-js'
-import { Loader2, Volume2, VolumeX } from 'lucide-react'
+import { Loader2, RefreshCw, Volume2, VolumeX } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 
 import { Button } from './ui/kit'
@@ -120,6 +120,9 @@ export function AvatarPlayer({ url, onEnded }: { url: string; onEnded?: () => vo
               <>
                 <p className="font-bold">Avatar could not connect</p>
                 <p className="text-sm text-white/75">{error}. Messages are still spoken on this device.</p>
+                <Button size="sm" variant="secondary" onClick={() => { setPhase('joining'); setError('') }}>
+                  <RefreshCw className="size-4" /> Try again
+                </Button>
               </>
             ) : phase === 'ended' ? (
               <>

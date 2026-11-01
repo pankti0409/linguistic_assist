@@ -5,7 +5,7 @@ const config: CapacitorConfig = {
   appName: 'SAMPARK',
   webDir: 'dist',
   server: {
-    url: 'http://10.181.9.214:5173',
+    androidScheme: 'http',
     cleartext: true,
   },
 };

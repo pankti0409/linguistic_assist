@@ -13,6 +13,7 @@ import logging
 import math
 import sys
 import threading
+import time
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -262,6 +263,7 @@ class ScribeService:
         self._on_activity: Callable[[], None] | None = None
         self._speaker = "PATIENT"
         self._language: str | None = None
+        self._last_remote_audio_ts: float = 0.0
         if stt is not None:
             health.set("scribe", "ok", "fake transcriber", backend="fake")
         elif settings.elevenlabs_api_key:
@@ -304,7 +306,7 @@ class ScribeService:
             self._on_final, self._on_activity = on_final, on_activity
             self._speaker, self._language = speaker, language
             mic = self._mic_factory()
-            mic.start(self._on_audio)
+            mic.start(self._on_local_audio)
             self._mic = mic
             self._mic_name = getattr(mic, "device_name", "injected microphone")
             self._health.set(
@@ -336,7 +338,20 @@ class ScribeService:
                 log.exception("transcription wait failed")
         return results
 
+    def push_remote_audio(self, pcm: bytes) -> None:
+        """Feed audio from a remote client (e.g. mobile phone microphone)."""
+        self._last_remote_audio_ts = time.monotonic()
+        self._process_audio(pcm)
+
+    def _on_local_audio(self, pcm: bytes) -> None:
+        if time.monotonic() - self._last_remote_audio_ts < 2.0:
+            return  # mobile mic active; ignore laptop room mic
+        self._process_audio(pcm)
+
     def _on_audio(self, pcm: bytes) -> None:
+        self._process_audio(pcm)
+
+    def _process_audio(self, pcm: bytes) -> None:
         with self._lock:
             seg = self._seg
             if seg is None:

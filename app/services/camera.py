@@ -130,6 +130,8 @@ class CameraHub:
         self._thread: threading.Thread | None = None
         self._seq = 0
         self._last_ts = -1
+        self._last_remote_ts: float = 0.0
+        self._remote_active: bool = False
         self.fps_measured = 0.0
 
     # --- lifecycle -------------------------------------------------------
@@ -176,6 +178,29 @@ class CameraHub:
             if cb in self._callbacks:
                 self._callbacks.remove(cb)
 
+    def push_remote_frame(self, data: bytes | np.ndarray) -> bool:
+        """Accepts a video frame from a remote client (e.g. mobile phone camera)."""
+        import cv2
+
+        if isinstance(data, (bytes, bytearray)):
+            arr = np.frombuffer(data, dtype=np.uint8)
+            img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        elif isinstance(data, np.ndarray):
+            img = data
+        else:
+            return False
+
+        if img is None or img.size == 0:
+            return False
+
+        self._last_remote_ts = time.monotonic()
+        if not self._remote_active:
+            self._remote_active = True
+            log.info("remote camera stream connected (phone/client camera active)")
+            self._status(True, "phone camera streaming")
+        self._emit(img)
+        return True
+
     # --- thread ----------------------------------------------------------
 
     def _status(self, ok: bool, detail: str, **extra: object) -> None:
@@ -212,6 +237,16 @@ class CameraHub:
         next_t = time.monotonic()
         window: deque[float] = deque(maxlen=30)
         while not self._stop.is_set():
+            if time.monotonic() - self._last_remote_ts < 3.0:
+                # Remote client (e.g. phone camera) is actively streaming frames.
+                # Yield to remote frames and do not poll the laptop webcam.
+                self._stop.wait(period)
+                continue
+            if self._remote_active and time.monotonic() - self._last_remote_ts >= 3.0:
+                self._remote_active = False
+                log.info("remote camera stream idle; falling back to local camera")
+                self._status(True, describe(source))
+
             try:
                 ok, image = source.read()
             except Exception:

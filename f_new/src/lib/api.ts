@@ -8,10 +8,17 @@ import type {
   Language, Metrics, Modality, PhraseEntry, Purpose, Speaker, TurnView, VoiceState,
 } from './types'
 
+const isNative = typeof window !== 'undefined' && (
+  Boolean((window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.()) ||
+  (window.location.hostname === 'localhost' && (window.location.port === '' || window.location.port === '80'))
+)
+const LAN_BACKEND = 'http://10.181.9.214:8765'
+const defaultHost = isNative ? LAN_BACKEND : 'http://127.0.0.1:8765'
+
 const envBackend =
   (typeof import.meta !== 'undefined' && import.meta.env?.VITE_BACKEND_URL) ||
-  (typeof window !== 'undefined' ? window.location.origin : '') ||
-  'http://127.0.0.1:8765'
+  (isNative ? LAN_BACKEND : (typeof window !== 'undefined' ? window.location.origin : '')) ||
+  defaultHost
 export const BACKEND_URL = envBackend.replace(/\/$/, '')
 const TOKEN_KEY = 'ps16.token'
 
@@ -35,9 +42,10 @@ const UNREACHABLE = 'The backend is not reachable. Start scripts/run.sh (macOS/L
 
 async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
   const token = getToken()
+  const endpoint = isNative ? `${BACKEND_URL}/backend${path}` : `/backend${path}`
   let res: Response
   try {
-    res = await fetch(`/backend${path}`, {
+    res = await fetch(endpoint, {
       ...init,
       headers: {
         ...(init.body ? { 'content-type': 'application/json' } : {}),

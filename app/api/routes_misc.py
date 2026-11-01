@@ -75,3 +75,26 @@ async def camera_preview(request: Request) -> StreamingResponse:
             await asyncio.sleep(1 / PREVIEW_FPS)
 
     return StreamingResponse(frames(), media_type="multipart/x-mixed-replace; boundary=frame")
+
+
+@router.post("/camera/frame")
+async def upload_camera_frame(request: Request) -> dict[str, bool]:
+    """Receive an encoded JPEG camera frame from a mobile client."""
+    body = await request.body()
+    if not body:
+        return {"ok": False}
+    hub = request.app.state.camera
+    ok = hub.push_remote_frame(body)
+    return {"ok": ok}
+
+
+@router.post("/audio/chunk")
+async def upload_audio_chunk(request: Request) -> dict[str, bool]:
+    """Receive raw 16kHz mono 16-bit PCM audio chunk from a mobile microphone."""
+    body = await request.body()
+    if not body:
+        return {"ok": False}
+    scribe = request.app.state.scribe
+    scribe.push_remote_audio(body)
+    return {"ok": True}
+

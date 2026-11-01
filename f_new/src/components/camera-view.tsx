@@ -1,14 +1,14 @@
 'use client'
 
-// The laptop webcam, as the backend sees it. The backend owns the device (R1), so the browser
-// never calls getUserMedia: the picture is the backend's in-memory MJPEG self-view, and the
-// overlays are its live face / mouth / gesture / lip results.
+// Client-side camera view. Uses the mobile/browser local camera (getUserMedia) when available,
+// renders it locally with zero latency, and streams lightweight JPEG frames to the backend
+// for MediaPipe face tracking, gestures, and lip hints. Falls back to backend MJPEG preview if needed.
 
 import { AnimatePresence, motion } from 'motion/react'
 import { Camera, CameraOff, Hand, RefreshCw, ScanFace, Waves } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
-import { previewUrl } from '@/lib/api'
+import { BACKEND_URL, getToken, previewUrl } from '@/lib/api'
 import { useBackend } from '@/lib/backend'
 import { cn } from '@/lib/utils'
 
@@ -22,6 +22,8 @@ export function CameraView({ size = 'md', className }: { size?: 'md' | 'lg'; cla
   const [nonce, setNonce] = useState(0)
   const [broken, setBroken] = useState(false)
   const [now, setNow] = useState(() => Date.now())
+  const videoRef = useRef<HTMLVideoElement>(null)
+  const [hasLocalCamera, setHasLocalCamera] = useState<boolean | null>(null)
   const on = consent.camera
   const preview = Boolean(config?.debug_preview)
 
@@ -32,6 +34,125 @@ export function CameraView({ size = 'md', className }: { size?: 'md' | 'lg'; cla
     return () => window.clearInterval(id)
   }, [gesture])
 
+  // Local device camera capture & frame streaming to backend
+  useEffect(() => {
+    if (!on) {
+      setHasLocalCamera(null)
+      return
+    }
+
+    let active = true
+    let stream: MediaStream | null = null
+    let ws: WebSocket | null = null
+    let timer: number | null = null
+    let inFlight = false
+
+    const startLocalCamera = async () => {
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+        if (active) setHasLocalCamera(false)
+        return
+      }
+
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: 'user',
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+          },
+          audio: false,
+        })
+        if (!active) {
+          stream.getTracks().forEach((t) => t.stop())
+          return
+        }
+
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream
+          videoRef.current.play().catch(() => undefined)
+        }
+        setHasLocalCamera(true)
+
+        // Set up WebSocket to stream frames directly to backend
+        const wsProtocol = BACKEND_URL.startsWith('https') ? 'wss:' : 'ws:'
+        const wsHost = BACKEND_URL.replace(/^https?:\/\//, '')
+        const token = getToken()
+        const wsUrl = `${wsProtocol}//${wsHost}/ws/camera${token ? `?token=${encodeURIComponent(token)}` : ''}`
+
+        try {
+          ws = new WebSocket(wsUrl)
+          ws.binaryType = 'arraybuffer'
+        } catch {
+          ws = null
+        }
+
+        const canvas = document.createElement('canvas')
+        canvas.width = 320
+        canvas.height = 240
+        const ctx = canvas.getContext('2d')
+
+        // Capture frames at ~12-15 FPS (every ~80ms)
+        timer = window.setInterval(() => {
+          if (!active || !videoRef.current || videoRef.current.readyState < 2) return
+          if (inFlight) return
+          if (!ctx) return
+
+          try {
+            ctx.drawImage(videoRef.current, 0, 0, canvas.width, canvas.height)
+            canvas.toBlob(
+              async (blob) => {
+                if (!blob || !active) return
+                if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount === 0) {
+                  const buf = await blob.arrayBuffer()
+                  if (active && ws.readyState === WebSocket.OPEN) {
+                    ws.send(buf)
+                  }
+                } else {
+                  inFlight = true
+                  try {
+                    await fetch(`${BACKEND_URL}/backend/camera/frame`, {
+                      method: 'POST',
+                      body: blob,
+                      headers: token ? { 'x-ps16-token': token } : {},
+                    })
+                  } catch {
+                    // ignore network drops
+                  } finally {
+                    inFlight = false
+                  }
+                }
+              },
+              'image/jpeg',
+              0.6,
+            )
+          } catch {
+            // ignore canvas frame extraction errors
+          }
+        }, 80)
+      } catch (err) {
+        if (!active) return
+        console.warn('Local camera access failed, falling back to backend stream:', err)
+        setHasLocalCamera(false)
+      }
+    }
+
+    startLocalCamera()
+
+    return () => {
+      active = false
+      if (timer) window.clearInterval(timer)
+      if (ws) {
+        try { ws.close() } catch { /* ignore */ }
+      }
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop())
+      }
+      if (videoRef.current) {
+        videoRef.current.srcObject = null
+      }
+    }
+  }, [on])
+
   const freshGesture = gesture && now - gesture.at < GESTURE_TTL_MS ? gesture : null
   const face = mouth?.face_present
   const level = Math.min(1, (mouth?.level ?? 0) / (ACTIVE_LEVEL * 2.5))
@@ -39,15 +160,23 @@ export function CameraView({ size = 'md', className }: { size?: 'md' | 'lg'; cla
   return (
     <div className={cn('relative overflow-hidden rounded-2xl border border-line bg-[#0e1215]', size === 'lg' ? 'aspect-video' : 'aspect-[4/3]', className)}>
       {!on ? (
-        <Overlay icon={<CameraOff className="size-6" />} title="Camera is off" body="Gestures and mouth tracking need the laptop webcam.">
+        <Overlay icon={<CameraOff className="size-6" />} title="Camera is off" body="Gestures and mouth tracking need camera access.">
           <Button variant="primary" size="sm" loading={busy === 'consent:camera'} onClick={() => setConsent('camera', true)} disabled={link === 'offline'}>
             <Camera className="size-4" /> Turn on camera
           </Button>
         </Overlay>
+      ) : hasLocalCamera ? (
+        <video
+          ref={videoRef}
+          autoPlay
+          playsInline
+          muted
+          className="size-full -scale-x-100 object-cover"
+        />
       ) : camera && !camera.ok && camera.detail !== 'stopped' ? (
-        <Overlay icon={<CameraOff className="size-6" />} title="Camera busy or missing" body={`${camera.detail}. Close other apps using the webcam; PS-16 keeps retrying.`} />
+        <Overlay icon={<CameraOff className="size-6" />} title="Camera busy or missing" body={`${camera.detail}. Close other apps using the camera; Sampark keeps retrying.`} />
       ) : !preview ? (
-        <Overlay icon={<ScanFace className="size-6" />} title="Tracking without a picture" body="The webcam is running and tracking your face, but the self-view is off. Set DEBUG_PREVIEW=1 in the backend .env to see yourself." />
+        <Overlay icon={<ScanFace className="size-6" />} title="Tracking without a picture" body="The camera is running and tracking your face, but preview is off. Set DEBUG_PREVIEW=1 in backend .env to see yourself." />
       ) : broken ? (
         <Overlay icon={<RefreshCw className="size-6" />} title="Picture paused" body="The preview stream stopped.">
           <Button size="sm" onClick={() => { setBroken(false); setNonce((n) => n + 1) }}><RefreshCw className="size-4" /> Reconnect</Button>
@@ -57,7 +186,7 @@ export function CameraView({ size = 'md', className }: { size?: 'md' | 'lg'; cla
         <img
           key={nonce}
           src={previewUrl(nonce)}
-          alt="Your webcam, mirrored, as the backend sees it"
+          alt="Camera preview"
           onError={() => setBroken(true)}
           className="size-full -scale-x-100 object-cover"
         />

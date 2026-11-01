@@ -6,7 +6,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 
-import { api, ApiError, errorText, wsUrl } from './api'
+import { api, ApiError, BACKEND_URL, errorText, getToken, wsUrl } from './api'
 import type {
   BackendConfig, BackendEvent, ConsentRecord, DialogueTurn, Fragment, Gender, Health, Language,
   LipResult, Modality, MouthActivity, Purpose, Speaker, TurnView, VoiceState,
@@ -271,6 +271,13 @@ export function BackendProvider({ children }: { children: React.ReactNode }) {
     }
   }, [refresh])
 
+  // Capture phone microphone while in CAPTURING state
+  useEffect(() => {
+    if (turn.state !== 'CAPTURING' || !consent.microphone) return
+    const stop = startMicStreaming(BACKEND_URL, getToken())
+    return stop
+  }, [turn.state, consent.microphone])
+
   const run = useCallback(async <T,>(label: string, fn: () => Promise<T>): Promise<T | null> => {
     setBusy(label)
     try { return await fn() } catch (e) { handleError(e); return null } finally { setBusy(null) }
@@ -341,3 +348,98 @@ export function useBackend(): Ctx {
   if (!c) throw new Error('useBackend outside BackendProvider')
   return c
 }
+
+function startMicStreaming(backendUrl: string, token: string): () => void {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    return () => {}
+  }
+
+  let active = true
+  let stream: MediaStream | null = null
+  let audioCtx: AudioContext | null = null
+  let processor: ScriptProcessorNode | null = null
+  let ws: WebSocket | null = null
+
+  const wsProtocol = backendUrl.startsWith('https') ? 'wss:' : 'ws:'
+  const wsHost = backendUrl.replace(/^https?:\/\//, '')
+  const wsUrl = `${wsProtocol}//${wsHost}/ws/audio${token ? `?token=${encodeURIComponent(token)}` : ''}`
+
+  try {
+    ws = new WebSocket(wsUrl)
+    ws.binaryType = 'arraybuffer'
+  } catch {
+    ws = null
+  }
+
+  navigator.mediaDevices
+    .getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    })
+    .then((s) => {
+      if (!active) {
+        s.getTracks().forEach((t) => t.stop())
+        return
+      }
+      stream = s
+      const AudioContextClass =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+      audioCtx = new AudioContextClass({ sampleRate: 16000 })
+      const source = audioCtx.createMediaStreamSource(stream)
+      // 4096 samples at 16kHz = ~256ms chunk
+      processor = audioCtx.createScriptProcessor(4096, 1, 1)
+
+      processor.onaudioprocess = (e) => {
+        if (!active) return
+        const input = e.inputBuffer.getChannelData(0)
+        const pcm16 = new Int16Array(input.length)
+        for (let i = 0; i < input.length; i++) {
+          const sample = Math.max(-1, Math.min(1, input[i]))
+          pcm16[i] = sample < 0 ? sample * 0x8000 : sample * 0x7FFF
+        }
+
+        if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount === 0) {
+          ws.send(pcm16.buffer)
+        } else {
+          fetch(`${backendUrl}/backend/audio/chunk`, {
+            method: 'POST',
+            body: pcm16.buffer,
+            headers: {
+              'content-type': 'application/octet-stream',
+              ...(token ? { 'x-ps16-token': token } : {}),
+            },
+          }).catch(() => undefined)
+        }
+      }
+
+      source.connect(processor)
+      processor.connect(audioCtx.destination)
+    })
+    .catch((err) => {
+      console.warn('Microphone recording error:', err)
+    })
+
+  return () => {
+    active = false
+    if (processor) {
+      try {
+        processor.disconnect()
+        processor.onaudioprocess = null
+      } catch { /* ignore */ }
+    }
+    if (audioCtx && audioCtx.state !== 'closed') {
+      try { audioCtx.close() } catch { /* ignore */ }
+    }
+    if (stream) {
+      stream.getTracks().forEach((t) => t.stop())
+    }
+    if (ws) {
+      try { ws.close() } catch { /* ignore */ }
+    }
+  }
+}
+

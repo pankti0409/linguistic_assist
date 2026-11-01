@@ -14,6 +14,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.cors import CORSMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.adapters.interfaces import FrameSource
@@ -188,6 +189,15 @@ def create_app(settings: Settings | None = None, overrides: Overrides | None = N
     async def _unhandled(_: Request, exc: Exception) -> JSONResponse:
         log.exception("unhandled error")
         return _error(500, "internal_error", type(exc).__name__, False)
+
+    # Cross-Origin support for mobile and LAN apps
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
     # Allowed hosts: loopback locally, hf.space in Hugging Face containers
     allowed_hosts = ["127.0.0.1", "localhost", "0.0.0.0", "*.hf.space", "hf.space", "*"]

@@ -68,3 +68,36 @@ async def events(ws: WebSocket) -> None:
     finally:
         closed.cancel()
         bus.unsubscribe(sub)
+
+
+@router.websocket("/ws/camera")
+async def ws_camera(ws: WebSocket) -> None:
+    if not origin_allowed(ws.headers.get("origin"), ws.app.state.settings.allowed_origins):
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    hub = ws.app.state.camera
+    try:
+        while True:
+            data = await ws.receive_bytes()
+            if data:
+                hub.push_remote_frame(data)
+    except (WebSocketDisconnect, Exception):
+        pass
+
+
+@router.websocket("/ws/audio")
+async def ws_audio(ws: WebSocket) -> None:
+    if not origin_allowed(ws.headers.get("origin"), ws.app.state.settings.allowed_origins):
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    scribe = ws.app.state.scribe
+    try:
+        while True:
+            data = await ws.receive_bytes()
+            if data:
+                scribe.push_remote_audio(data)
+    except (WebSocketDisconnect, Exception):
+        pass
+

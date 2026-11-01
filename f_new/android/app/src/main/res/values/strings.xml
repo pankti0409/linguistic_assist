@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">SAMPARK</string>
+    <string name="title_activity_main">SAMPARK</string>
+    <string name="package_name">com.sampark.app</string>
+    <string name="custom_url_scheme">com.sampark.app</string>
+</resources>
