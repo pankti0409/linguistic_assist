@@ -1,157 +1,190 @@
 'use client'
 
-// Client-side camera view. Uses the mobile/browser local camera (getUserMedia) when available,
-// renders it locally with zero latency, and streams lightweight JPEG frames to the backend
-// for MediaPipe face tracking, gestures, and lip hints. Falls back to backend MJPEG preview if needed.
+// Client-side camera view for SAMPARK.
+// Exclusively uses the mobile phone front camera (getUserMedia), renders it locally with zero latency,
+// and streams lightweight JPEG frames to the Mac backend for MediaPipe face tracking, gestures, and lip hints.
+// NEVER falls back to the Mac laptop webcam.
 
 import { AnimatePresence, motion } from 'motion/react'
-import { Camera, CameraOff, Hand, RefreshCw, ScanFace, Waves } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { Camera, CameraOff, Hand, Loader2, Waves } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
-import { BACKEND_URL, getToken, previewUrl } from '@/lib/api'
+import { BACKEND_URL, getToken } from '@/lib/api'
 import { useBackend } from '@/lib/backend'
 import { cn } from '@/lib/utils'
 
 import { Badge, Button, Dot } from './ui/kit'
 
-const ACTIVE_LEVEL = 0.035 // backend MOUTH_ON_STD default; the meter marks it
+const ACTIVE_LEVEL = 0.035
 const GESTURE_TTL_MS = 2600
 
 export function CameraView({ size = 'md', className }: { size?: 'md' | 'lg'; className?: string }) {
-  const { consent, config, camera, mouth, gesture, lip, setConsent, busy, link } = useBackend()
-  const [nonce, setNonce] = useState(0)
-  const [broken, setBroken] = useState(false)
+  const { consent, mouth, gesture, lip, setConsent, busy, link } = useBackend()
   const [now, setNow] = useState(() => Date.now())
   const videoRef = useRef<HTMLVideoElement>(null)
-  const [hasLocalCamera, setHasLocalCamera] = useState<boolean | null>(null)
+  const [hasLocalCamera, setHasLocalCamera] = useState<boolean>(false)
+  const [starting, setStarting] = useState<boolean>(false)
+  const [cameraError, setCameraError] = useState<string | null>(null)
+  const streamRef = useRef<MediaStream | null>(null)
+  const wsRef = useRef<WebSocket | null>(null)
+  const timerRef = useRef<number | null>(null)
   const on = consent.camera
-  const preview = Boolean(config?.debug_preview)
 
-  useEffect(() => { setBroken(false); setNonce((n) => n + 1) }, [on, preview, camera?.ok])
   useEffect(() => {
     if (!gesture) return
     const id = window.setInterval(() => setNow(Date.now()), 400)
     return () => window.clearInterval(id)
   }, [gesture])
 
-  // Local device camera capture & frame streaming to backend
-  useEffect(() => {
-    if (!on) {
-      setHasLocalCamera(null)
+  const startLocalCamera = useCallback(async () => {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      setCameraError('Camera API is not supported in this environment.')
+      setHasLocalCamera(false)
       return
     }
 
-    let active = true
+    setStarting(true)
+    setCameraError(null)
+
+    // Sequential constraints fallback for Android front camera
+    const constraintList: MediaStreamConstraints[] = [
+      { video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false },
+      { video: { facingMode: 'user' }, audio: false },
+      { video: true, audio: false },
+    ]
+
     let stream: MediaStream | null = null
-    let ws: WebSocket | null = null
-    let timer: number | null = null
-    let inFlight = false
+    let lastErr: unknown = null
 
-    const startLocalCamera = async () => {
-      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-        if (active) setHasLocalCamera(false)
-        return
-      }
-
+    for (const c of constraintList) {
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: 'user',
-            width: { ideal: 640 },
-            height: { ideal: 480 },
-          },
-          audio: false,
-        })
-        if (!active) {
-          stream.getTracks().forEach((t) => t.stop())
-          return
-        }
-
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream
-          videoRef.current.play().catch(() => undefined)
-        }
-        setHasLocalCamera(true)
-
-        // Set up WebSocket to stream frames directly to backend
-        const wsProtocol = BACKEND_URL.startsWith('https') ? 'wss:' : 'ws:'
-        const wsHost = BACKEND_URL.replace(/^https?:\/\//, '')
-        const token = getToken()
-        const wsUrl = `${wsProtocol}//${wsHost}/ws/camera${token ? `?token=${encodeURIComponent(token)}` : ''}`
-
-        try {
-          ws = new WebSocket(wsUrl)
-          ws.binaryType = 'arraybuffer'
-        } catch {
-          ws = null
-        }
-
-        const canvas = document.createElement('canvas')
-        canvas.width = 320
-        canvas.height = 240
-        const ctx = canvas.getContext('2d')
-
-        // Capture frames at ~12-15 FPS (every ~80ms)
-        timer = window.setInterval(() => {
-          if (!active || !videoRef.current || videoRef.current.readyState < 2) return
-          if (inFlight) return
-          if (!ctx) return
-
-          try {
-            ctx.drawImage(videoRef.current, 0, 0, canvas.width, canvas.height)
-            canvas.toBlob(
-              async (blob) => {
-                if (!blob || !active) return
-                if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount === 0) {
-                  const buf = await blob.arrayBuffer()
-                  if (active && ws.readyState === WebSocket.OPEN) {
-                    ws.send(buf)
-                  }
-                } else {
-                  inFlight = true
-                  try {
-                    await fetch(`${BACKEND_URL}/backend/camera/frame`, {
-                      method: 'POST',
-                      body: blob,
-                      headers: token ? { 'x-ps16-token': token } : {},
-                    })
-                  } catch {
-                    // ignore network drops
-                  } finally {
-                    inFlight = false
-                  }
-                }
-              },
-              'image/jpeg',
-              0.6,
-            )
-          } catch {
-            // ignore canvas frame extraction errors
-          }
-        }, 80)
+        stream = await navigator.mediaDevices.getUserMedia(c)
+        if (stream) break
       } catch (err) {
-        if (!active) return
-        console.warn('Local camera access failed, falling back to backend stream:', err)
-        setHasLocalCamera(false)
+        lastErr = err
       }
     }
 
-    startLocalCamera()
+    if (!stream) {
+      console.warn('Camera acquisition failed:', lastErr)
+      setStarting(false)
+      setHasLocalCamera(false)
+      setCameraError('Please allow camera permission in phone settings or tap to allow.')
+      return
+    }
 
-    return () => {
-      active = false
-      if (timer) window.clearInterval(timer)
-      if (ws) {
-        try { ws.close() } catch { /* ignore */ }
+    // Clean up previous stream if any
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop())
+    }
+    streamRef.current = stream
+
+    if (videoRef.current) {
+      videoRef.current.srcObject = stream
+      videoRef.current.play().catch(() => undefined)
+    }
+
+    setHasLocalCamera(true)
+    setStarting(false)
+    setCameraError(null)
+
+    // Connect WebSocket for streaming JPEG frames to backend
+    if (wsRef.current) {
+      try { wsRef.current.close() } catch { /* ignore */ }
+    }
+
+    const wsProtocol = BACKEND_URL.startsWith('https') ? 'wss:' : 'ws:'
+    const wsHost = BACKEND_URL.replace(/^https?:\/\//, '')
+    const token = getToken()
+    const wsUrl = `${wsProtocol}//${wsHost}/ws/camera${token ? `?token=${encodeURIComponent(token)}` : ''}`
+
+    try {
+      const ws = new WebSocket(wsUrl)
+      ws.binaryType = 'arraybuffer'
+      wsRef.current = ws
+    } catch {
+      wsRef.current = null
+    }
+
+    const canvas = document.createElement('canvas')
+    canvas.width = 320
+    canvas.height = 240
+    const ctx = canvas.getContext('2d')
+    let inFlight = false
+
+    if (timerRef.current) window.clearInterval(timerRef.current)
+
+    // Extract frames at ~12 FPS
+    timerRef.current = window.setInterval(() => {
+      const vid = videoRef.current
+      if (!vid || vid.readyState < 2 || inFlight || !ctx) return
+
+      try {
+        ctx.drawImage(vid, 0, 0, canvas.width, canvas.height)
+        canvas.toBlob(
+          async (blob) => {
+            if (!blob) return
+            const ws = wsRef.current
+            if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount === 0) {
+              const buf = await blob.arrayBuffer()
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(buf)
+              }
+            } else {
+              inFlight = true
+              try {
+                await fetch(`${BACKEND_URL}/backend/camera/frame`, {
+                  method: 'POST',
+                  body: blob,
+                  headers: token ? { 'x-ps16-token': token } : {},
+                })
+              } catch {
+                // ignore network drops
+              } finally {
+                inFlight = false
+              }
+            }
+          },
+          'image/jpeg',
+          0.6,
+        )
+      } catch {
+        // ignore canvas extraction errors
       }
-      if (stream) {
-        stream.getTracks().forEach((t) => t.stop())
+    }, 80)
+  }, [])
+
+  // Auto-start camera when consent is enabled
+  useEffect(() => {
+    if (on) {
+      startLocalCamera()
+    } else {
+      setHasLocalCamera(false)
+      setStarting(false)
+      if (timerRef.current) window.clearInterval(timerRef.current)
+      if (wsRef.current) {
+        try { wsRef.current.close() } catch { /* ignore */ }
+      }
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop())
+        streamRef.current = null
       }
       if (videoRef.current) {
         videoRef.current.srcObject = null
       }
     }
-  }, [on])
+
+    return () => {
+      if (timerRef.current) window.clearInterval(timerRef.current)
+      if (wsRef.current) {
+        try { wsRef.current.close() } catch { /* ignore */ }
+      }
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop())
+        streamRef.current = null
+      }
+    }
+  }, [on, startLocalCamera])
 
   const freshGesture = gesture && now - gesture.at < GESTURE_TTL_MS ? gesture : null
   const face = mouth?.face_present
@@ -159,40 +192,38 @@ export function CameraView({ size = 'md', className }: { size?: 'md' | 'lg'; cla
 
   return (
     <div className={cn('relative overflow-hidden rounded-2xl border border-line bg-[#0e1215]', size === 'lg' ? 'aspect-video' : 'aspect-[4/3]', className)}>
+      {/* Video element is permanently attached to avoid DOM re-creation flickering */}
+      <video
+        ref={videoRef}
+        autoPlay
+        playsInline
+        muted
+        className={cn('size-full -scale-x-100 object-cover', !hasLocalCamera && 'hidden')}
+      />
+
       {!on ? (
-        <Overlay icon={<CameraOff className="size-6" />} title="Camera is off" body="Gestures and mouth tracking need camera access.">
+        <Overlay icon={<CameraOff className="size-6" />} title="Camera is off" body="Turn on camera to enable gesture and mouth tracking on your phone.">
           <Button variant="primary" size="sm" loading={busy === 'consent:camera'} onClick={() => setConsent('camera', true)} disabled={link === 'offline'}>
             <Camera className="size-4" /> Turn on camera
           </Button>
         </Overlay>
-      ) : hasLocalCamera ? (
-        <video
-          ref={videoRef}
-          autoPlay
-          playsInline
-          muted
-          className="size-full -scale-x-100 object-cover"
-        />
-      ) : camera && !camera.ok && camera.detail !== 'stopped' ? (
-        <Overlay icon={<CameraOff className="size-6" />} title="Camera busy or missing" body={`${camera.detail}. Close other apps using the camera; Sampark keeps retrying.`} />
-      ) : !preview ? (
-        <Overlay icon={<ScanFace className="size-6" />} title="Tracking without a picture" body="The camera is running and tracking your face, but preview is off. Set DEBUG_PREVIEW=1 in backend .env to see yourself." />
-      ) : broken ? (
-        <Overlay icon={<RefreshCw className="size-6" />} title="Picture paused" body="The preview stream stopped.">
-          <Button size="sm" onClick={() => { setBroken(false); setNonce((n) => n + 1) }}><RefreshCw className="size-4" /> Reconnect</Button>
+      ) : starting ? (
+        <Overlay icon={<Loader2 className="size-6 animate-spin" />} title="Starting Phone Camera" body="Connecting to your device front camera…">
+          <span className="text-xs text-white/50">Allow camera permission if prompted</span>
         </Overlay>
-      ) : (
-        // eslint-disable-next-line @next/next/no-img-element
-        <img
-          key={nonce}
-          src={previewUrl(nonce)}
-          alt="Camera preview"
-          onError={() => setBroken(true)}
-          className="size-full -scale-x-100 object-cover"
-        />
-      )}
+      ) : !hasLocalCamera ? (
+        <Overlay
+          icon={<Camera className="size-6 text-butter-ink" />}
+          title={cameraError ? 'Phone Camera Permission Needed' : 'Phone Camera Ready'}
+          body={cameraError ?? 'Tap below to activate your phone’s front camera.'}
+        >
+          <Button variant="primary" size="sm" onClick={startLocalCamera}>
+            <Camera className="size-4" /> Allow Phone Camera
+          </Button>
+        </Overlay>
+      ) : null}
 
-      {on && (
+      {on && hasLocalCamera && (
         <>
           <div className="pointer-events-none absolute inset-x-3 top-3 flex flex-wrap items-center gap-2">
             <Badge tone={face ? 'sage' : 'butter'} className="backdrop-blur-sm">

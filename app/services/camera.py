@@ -80,6 +80,23 @@ class OpenCVCamera:
             self.opened_index = None
 
 
+class RemoteFrameSource:
+    """FrameSource that receives frames from a remote client (e.g. mobile phone).
+    Does NOT open or claim any local webcam on the host laptop.
+    """
+
+    description = "mobile phone camera (remote client)"
+
+    def open(self) -> bool:
+        return True
+
+    def read(self) -> tuple[bool, np.ndarray | None]:
+        return False, None
+
+    def close(self) -> None:
+        pass
+
+
 def camera_indices(source: str) -> tuple[int, ...]:
     first = int(source)
     return (first, *[i for i in FALLBACK_INDICES if i != first])
@@ -87,6 +104,8 @@ def camera_indices(source: str) -> tuple[int, ...]:
 
 def make_source(settings: Settings) -> FrameSource:
     src = settings.camera_source
+    if src in ("remote", "phone", "none", ""):
+        return RemoteFrameSource()
     if src.isdigit():
         return OpenCVCamera(camera_indices(src), settings.camera_size, settings.camera_fps)
     if not settings.simulate:
@@ -233,6 +252,11 @@ class CameraHub:
 
     def _pump(self, source: FrameSource) -> None:
         period = 1.0 / max(1, self._settings.camera_fps)
+        if isinstance(source, RemoteFrameSource):
+            while not self._stop.is_set():
+                self._stop.wait(period)
+            return
+
         fails = 0
         next_t = time.monotonic()
         window: deque[float] = deque(maxlen=30)

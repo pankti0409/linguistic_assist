@@ -54,7 +54,7 @@ class Settings:
 
     # runtime switches
     simulate: bool = False
-    camera_source: str = "0"
+    camera_source: str = "remote"
     mic_device: str = ""  # sounddevice input name/index; empty prefers built-in on macOS
     lip_enabled: bool = True
     lip_checkpoint: Path = field(default_factory=lambda: ROOT / "assets" / "lip" / "vsr.pth")
