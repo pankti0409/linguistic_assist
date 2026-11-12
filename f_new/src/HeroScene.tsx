@@ -97,7 +97,6 @@ export default function HeroScene({
 
     let disposed = false;
     let frameId = 0;
-    let videoFrameId = 0;
     let inView = true;
     let fontReady = false;
     let darkReady = false;
@@ -260,6 +259,15 @@ export default function HeroScene({
       render();
     };
 
+    const scheduleTick = () => {
+      if (!frameId && !disposed) {
+        frameId = requestAnimationFrame(() => {
+          frameId = 0;
+          tick();
+        });
+      }
+    };
+
     const tick = () => {
       if (disposed) return;
 
@@ -327,15 +335,11 @@ export default function HeroScene({
         render();
       }
 
-      if (motionRef.current && inView && !document.hidden) {
-        if ("requestVideoFrameCallback" in videoDark) {
-          videoFrameId = videoDark.requestVideoFrameCallback(tick);
-        } else {
-          frameId = requestAnimationFrame(tick);
-        }
-      } else if (current !== target) {
-        // Keep animating transition even while scene is paused
-        frameId = requestAnimationFrame(tick);
+      if ((motionRef.current && inView && !document.hidden) || current !== target) {
+        // Keep uploads flowing during playback, including after resuming from pause.
+        // requestVideoFrameCallback can leave the canvas stranded if playback starts
+        // after reduced-motion mode or a pause has stopped its one-shot callback.
+        scheduleTick();
       }
     };
 
@@ -344,6 +348,7 @@ export default function HeroScene({
       if (motionRef.current && inView && !document.hidden) {
         videoDark.play().catch(() => onPlaybackRef.current(false));
         videoLight.play().catch(() => {});
+        scheduleTick();
       } else {
         videoDark.pause();
         videoLight.pause();
@@ -426,9 +431,6 @@ export default function HeroScene({
     return () => {
       disposed = true;
       cancelAnimationFrame(frameId);
-      if (videoFrameId && "cancelVideoFrameCallback" in videoDark) {
-        videoDark.cancelVideoFrameCallback(videoFrameId);
-      }
       videoDark.pause();
       videoDark.removeAttribute("src");
       videoDark.load();
